@@ -1,0 +1,490 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>津波避難行動実験（2D地図条件）</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <style>
+    body { margin: 0; font-family: "Meiryo", sans-serif; display: flex; flex-direction: column; height: 100vh; }
+    #header { background: #1e293b; color: #fff; padding: 10px 20px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; }
+    #controls { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+    input, select, button { padding: 6px 10px; font-size: 14px; border-radius: 4px; border: none; }
+    button { cursor: pointer; font-weight: bold; }
+    #btn-start { background: #10b981; color: white; }
+    #btn-undo { background: #f59e0b; color: white; }
+    #btn-finish { background: #ef4444; color: white; }
+    button:disabled { background: #64748b !important; cursor: not-allowed; }
+    #timer { font-size: 18px; font-weight: bold; color: #38bdf8; min-width: 110px; }
+    #instruction { background: #fef3c7; color: #92400e; padding: 8px 20px; font-size: 14px; border-bottom: 1px solid #fde68a; }
+    #map { flex: 1; width: 100%; }
+    #overlay { position: fixed; inset: 0; background: rgba(15,23,42,.75); z-index: 2000; display: flex; align-items: center; justify-content: center; }
+    #overlay[hidden] { display: none; }
+    #dialog { white-space: pre-line; background: #fff; padding: 24px 32px; border-radius: 8px; max-width: 440px; text-align: center; line-height: 1.7; }
+    #dialog button { margin: 4px; background: #2563eb; color: #fff; }
+    #toast { position: fixed; left: 50%; top: 140px; transform: translateX(-50%); background: #b91c1c; color: #fff; padding: 8px 16px; border-radius: 6px; z-index: 1500; font-size: 14px; }
+    #toast[hidden] { display: none; }
+  </style>
+</head>
+<body>
+
+  <div id="header">
+    <div id="controls">
+      <label>被験者ID: <input type="text" id="participant-id" placeholder="例: 2D_01" size="8" maxlength="32" /></label>
+      <label>地図条件:
+        <select id="map-type">
+          <option value="gsi_std">国土地理院（標準地図）</option>
+          <option value="gsi_pale">国土地理院（淡色地図）</option>
+          <option value="gsi_photo">国土地理院（航空写真）</option>
+          <option value="carto">シンプル地図（CartoDB）</option>
+        </select>
+      </label>
+      <button id="btn-start">実験スタート</button>
+      <button id="btn-undo" disabled>1つ戻る</button>
+      <button id="btn-finish" disabled>ここに避難する（完了・送信）</button>
+    </div>
+    <div id="timer">経過: 0.0 秒</div>
+  </div>
+
+  <div id="instruction">
+    <strong>【操作手順】</strong> ①被験者ID（氏名は入力しない）を入力して「実験スタート」 → ②地図上の道路・交差点を順番にクリックして移動 → ③津波避難ビル（青丸）に到達したら「ここに避難する」。灰色の範囲の外へは移動できません。<br>
+    ※操作の記録（クリック位置・時間など）は、完了時に研究者へ送信されます。
+  </div>
+
+  <div id="map"></div>
+  <div id="toast" hidden></div>
+
+  <div id="overlay" hidden>
+    <div id="dialog">
+      <p id="dialog-message"></p>
+      <button id="btn-retry" hidden>もう一度送信する</button>
+      <button id="btn-save" hidden>この端末にデータを保存する</button>
+      <button id="btn-close" hidden>閉じる</button>
+    </div>
+  </div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script>
+    // ==========================================
+    // 0. データ送信先（Google Apps Script の「ウェブアプリURL」を "" の中に貼る）
+    // ==========================================
+    const SUBMIT_URL = "https://script.google.com/macros/s/AKfycbxinKbzkDw09cS1FZyCfrYbV1_38yMnXmgVnmCNECMyMMAVru9p9KOgIBGPloqJPxTM/exec";
+
+    if (typeof L === "undefined") {
+      alert("地図の読み込みに失敗しました。インターネット接続や広告ブロック機能を確認して、再読み込みしてください。");
+    }
+
+    // ==========================================
+    // 1. スタート地点と津波避難ビル
+    //    座標: 大阪市オープンデータ（指定緊急避難場所、2021年12月版）
+    //    T17のみマップナビおおさかの画像上の位置から推定
+    // ==========================================
+    // 実験エリア（南側）。この範囲の中だけ移動・避難先選択ができる。
+    // 頂点は [緯度, 経度]。範囲を直すときはここを書き換える。
+    const AREA = [
+      [34.650591, 135.425166], [34.651234, 135.427814], [34.651643, 135.429962], [34.652694, 135.432109],
+      [34.653979, 135.434972], [34.655089, 135.437549], [34.655182, 135.439196], [34.653418, 135.441272],
+      [34.651818, 135.439554], [34.650650, 135.438695], [34.649949, 135.436404], [34.648780, 135.433541],
+      [34.648547, 135.431680], [34.649364, 135.427814], [34.650065, 135.425810]
+    ];
+    // 避難ビルに「到達した」とみなす距離（m）
+    const ARRIVE_M = 30;
+
+    const START_LAT = 34.65100;
+    const START_LNG = 135.42989;
+
+    const SHELTERS = [
+      { id: "T01", name: "ホテルシーガルてんぽーざん大阪", lat: 34.653215, lng: 135.429409 },
+      { id: "T02", name: "間口 本社ビル", lat: 34.652578, lng: 135.429776 },
+      { id: "T03", name: "日本貨物検数協会ビル", lat: 34.654253, lng: 135.430103 },
+      { id: "T04", name: "中谷ビル", lat: 34.652824, lng: 135.430179 },
+      { id: "T05", name: "大阪港湾合同庁舎", lat: 34.653251, lng: 135.430637 },
+      { id: "T06", name: "市営一条通住宅1号館", lat: 34.654939, lng: 135.431010 },
+      { id: "T07", name: "大阪港湾福利厚生協会・みなと住宅", lat: 34.651657, lng: 135.432660 },
+      { id: "T08", name: "辰巳商會", lat: 34.653634, lng: 135.432722 },
+      { id: "T09", name: "コーシャハイツ港（2号棟）", lat: 34.651839, lng: 135.433898 },
+      { id: "T10", name: "コーシャハイツ港", lat: 34.651391, lng: 135.434213 },
+      { id: "T11", name: "Osaka Metro 大阪港駅", lat: 34.654083, lng: 135.434800 },
+      { id: "T12", name: "ポートサイド築港", lat: 34.653472, lng: 135.435844 },
+      { id: "T13", name: "築港小学校", lat: 34.652868, lng: 135.435859 },
+      { id: "T14", name: "築港中学校", lat: 34.652834, lng: 135.438125 },
+      { id: "T15", name: "海岸通ハウス", lat: 34.651460, lng: 135.438161 },
+      { id: "T16", name: "日本通運 中央国際物流センター", lat: 34.648078, lng: 135.442326 },
+      { id: "T17", name: "天保山船客上屋", lat: 34.656837, lng: 135.431240 }
+    ];
+
+    function insideArea(lat, lng) {
+      let c = false;
+      for (let i = 0, j = AREA.length - 1; i < AREA.length; j = i++) {
+        const [yi, xi] = AREA[i], [yj, xj] = AREA[j];
+        if ((yi > lat) !== (yj > lat) && lng < (xj - xi) * (lat - yi) / (yj - yi) + xi) c = !c;
+      }
+      return c;
+    }
+    // 実験で使うのはエリア内のビルだけ（T07, T09, T10, T12, T13, T14, T15 の7棟）
+    const ACTIVE = SHELTERS.filter((b) => insideArea(b.lat, b.lng));
+
+    // ==========================================
+    // 2. 地図
+    // ==========================================
+    const areaBounds = L.latLngBounds(AREA);
+    const map = L.map("map", { doubleClickZoom: false, minZoom: 15, maxBounds: areaBounds.pad(0.5), maxBoundsViscosity: 1.0 });
+    const resetView = () => map.fitBounds(areaBounds, { padding: [20, 20], animate: false });
+    resetView();
+
+    const TILES = {
+      gsi_std: { url: "https://cyberjapandata.gsi.go.jp/xyz/std/{z}/{x}/{y}.png", credit: "国土地理院" },
+      gsi_pale: { url: "https://cyberjapandata.gsi.go.jp/xyz/pale/{z}/{x}/{y}.png", credit: "国土地理院" },
+      gsi_photo: { url: "https://cyberjapandata.gsi.go.jp/xyz/seamlessphoto/{z}/{x}/{y}.jpg", credit: "国土地理院" },
+      carto: { url: "https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png", credit: "OpenStreetMap, CARTO" }
+    };
+    const layers = {};
+    Object.keys(TILES).forEach((k) => {
+      layers[k] = L.tileLayer(TILES[k].url, { attribution: "&copy; " + TILES[k].credit, maxZoom: 18 });
+    });
+
+    const $ = (id) => document.getElementById(id);
+    let currentLayer = layers.gsi_std.addTo(map);
+    $("map-type").addEventListener("change", (e) => {
+      map.removeLayer(currentLayer);
+      currentLayer = layers[e.target.value].addTo(map);
+    });
+
+    // エリアの外を灰色で覆い、境界線を引く
+    L.polygon([[[-90, -180], [-90, 180], [90, 180], [90, -180]], AREA],
+      { stroke: false, fillColor: "#334155", fillOpacity: 0.45, interactive: false }).addTo(map);
+    L.polygon(AREA, { color: "#111827", weight: 3, fill: false, interactive: false }).addTo(map);
+
+    L.marker([START_LAT, START_LNG]).addTo(map).bindPopup("<b>スタート地点（現在地）</b>").openPopup();
+    ACTIVE.forEach((b) => {
+      L.circleMarker([b.lat, b.lng], { radius: 8, color: "#2563eb", fillColor: "#3b82f6", fillOpacity: 0.7 })
+        .addTo(map).bindTooltip(b.name, { direction: "top" });
+    });
+
+    // ==========================================
+    // 3. 記録
+    // ==========================================
+    let isRunning = false;
+    let startTime = 0;
+    let timerInterval = null;
+    let trajectory = [];
+    let events = [];
+    let session = null;
+    let result = null;
+    const polyline = L.polyline([], { color: "#ef4444", weight: 4 }).addTo(map);
+    let stepMarkers = [];
+
+    const elapsedNow = () => Number(((performance.now() - startTime) / 1000).toFixed(2));
+
+    function logEvent(type, lat, lng, extra) {
+      events.push({
+        seq: events.length, type, elapsed_sec: elapsedNow(),
+        lat: lat == null ? "" : Number(lat.toFixed(6)),
+        lng: lng == null ? "" : Number(lng.toFixed(6)),
+        zoom: map.getZoom(), detail: extra || ""
+      });
+    }
+
+    function nearestShelter(lat, lng) {
+      let best = null;
+      ACTIVE.forEach((b) => {
+        const d = map.distance([lat, lng], [b.lat, b.lng]);
+        if (!best || d < best.dist) best = { id: b.id, name: b.name, dist: d };
+      });
+      return best;
+    }
+    const shelterLabel = (s) => `${s.id}(${Math.round(s.dist)}m)`;
+
+    function setRunning(running) {
+      $("btn-start").disabled = running;
+      $("btn-undo").disabled = !running;
+      $("btn-finish").disabled = !running;
+      $("participant-id").disabled = running;
+      $("map-type").disabled = running;
+    }
+
+    $("btn-start").addEventListener("click", () => {
+      const pid = $("participant-id").value.trim();
+      if (!/^[A-Za-z0-9_-]{1,32}$/.test(pid)) {
+        alert("被験者IDを半角の英数字・_・- で入力してください（例: 2D_01）");
+        return;
+      }
+      map.closePopup();
+      resetView();
+      startTime = performance.now();
+      session = {
+        session_id: Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 8),
+        participant_id: pid,
+        map_type: $("map-type").value,
+        started_at: new Date().toISOString()
+      };
+      const near = nearestShelter(START_LAT, START_LNG);
+      trajectory = [{ step: 0, lat: START_LAT, lng: START_LNG, elapsed_sec: 0, dwell_sec: 0, segment_dist_m: 0,
+        nearest_shelter: shelterLabel(near), nearest_shelter_name: near.name }];
+      events = [];
+      logEvent("start", START_LAT, START_LNG);
+      polyline.setLatLngs([[START_LAT, START_LNG]]);
+      stepMarkers.forEach((m) => map.removeLayer(m));
+      stepMarkers = [];
+      isRunning = true;
+      setRunning(true);
+      $("timer").textContent = "経過: 0.0 秒";
+      timerInterval = setInterval(() => {
+        $("timer").textContent = `経過: ${((performance.now() - startTime) / 1000).toFixed(1)} 秒`;
+      }, 100);
+    });
+
+    let toastTimer = null;
+    function toast(msg) {
+      $("toast").textContent = msg;
+      $("toast").hidden = false;
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => { $("toast").hidden = true; }, 2500);
+    }
+
+    map.on("click", (e) => {
+      if (!isRunning) return;
+      if (!insideArea(e.latlng.lat, e.latlng.lng)) {
+        logEvent("click_outside", e.latlng.lat, e.latlng.lng);
+        toast("実験エリア（黒線の内側）の中をクリックしてください");
+        return;
+      }
+      const elapsed = elapsedNow();
+      const prev = trajectory[trajectory.length - 1];
+      const near = nearestShelter(e.latlng.lat, e.latlng.lng);
+      const point = {
+        step: trajectory.length,
+        lat: Number(e.latlng.lat.toFixed(6)),
+        lng: Number(e.latlng.lng.toFixed(6)),
+        elapsed_sec: elapsed,
+        dwell_sec: Number((elapsed - prev.elapsed_sec).toFixed(2)),
+        segment_dist_m: Number(map.distance([prev.lat, prev.lng], e.latlng).toFixed(1)),
+        nearest_shelter: shelterLabel(near),
+        nearest_shelter_name: near.name
+      };
+      trajectory.push(point);
+      logEvent("click", point.lat, point.lng);
+      polyline.addLatLng([point.lat, point.lng]);
+      stepMarkers.push(L.circleMarker([point.lat, point.lng], { radius: 5, color: "#dc2626", fillColor: "#f87171", fillOpacity: 1 }).addTo(map));
+    });
+
+    // 地図の移動・拡大縮小も記録する
+    map.on("moveend", () => {
+      if (!isRunning) return;
+      const c = map.getCenter();
+      logEvent("view", c.lat, c.lng, "map_center");
+    });
+
+    $("btn-undo").addEventListener("click", () => {
+      if (!isRunning || trajectory.length <= 1) return;
+      const removed = trajectory.pop();
+      logEvent("undo", removed.lat, removed.lng, "removed_step_" + removed.step);
+      map.removeLayer(stepMarkers.pop());
+      polyline.setLatLngs(trajectory.map((p) => [p.lat, p.lng]));
+    });
+
+    // ==========================================
+    // 4. 完了・データ作成
+    // ==========================================
+    const toCsv = (cols, rows) => cols.join(",") + "\n" + rows.map((r) => cols.map((c) => r[c]).join(",")).join("\n") + "\n";
+    const STEP_COLS = ["participant_id", "session_id", "map_type", "step", "lat", "lng", "elapsed_sec", "dwell_sec", "segment_dist_m", "total_dist_m", "nearest_shelter"];
+    const EVENT_COLS = ["participant_id", "session_id", "map_type", "seq", "type", "elapsed_sec", "lat", "lng", "zoom", "detail"];
+
+    $("btn-finish").addEventListener("click", async () => {
+      if (!isRunning) return;
+      if (trajectory.length <= 1) {
+        alert("地図上をクリックして避難先まで移動してから完了ボタンを押してください。");
+        return;
+      }
+      const lastPt = trajectory[trajectory.length - 1];
+      const arrived = nearestShelter(lastPt.lat, lastPt.lng);
+      if (arrived.dist > ARRIVE_M) {
+        logEvent("finish_rejected", lastPt.lat, lastPt.lng, shelterLabel(arrived));
+        alert("まだ津波避難ビルに着いていません。青丸のビルまで移動してから押してください。");
+        return;
+      }
+      const finishSec = elapsedNow();
+      logEvent("finish");
+      isRunning = false;
+      clearInterval(timerInterval);
+      setRunning(false);
+      $("btn-start").disabled = true;
+
+      const total = Number(trajectory.reduce((s, p) => s + p.segment_dist_m, 0).toFixed(1));
+      const last = trajectory[trajectory.length - 1];
+      const chosen = nearestShelter(last.lat, last.lng);
+      const base = { participant_id: session.participant_id, session_id: session.session_id, map_type: session.map_type };
+      const steps = trajectory.map((p) => ({ ...base, ...p, total_dist_m: total }));
+      const eventRows = events.map((ev) => ({ ...base, ...ev }));
+      const summary = {
+        ...session,
+        finished_at: new Date().toISOString(),
+        first_click_sec: events.find((ev) => ev.type === "click").elapsed_sec,
+        last_click_sec: last.elapsed_sec,
+        finish_sec: finishSec,
+        final_decision_sec: Number((finishSec - last.elapsed_sec).toFixed(2)),
+        total_dist_m: total,
+        step_count: trajectory.length - 1,
+        undo_count: events.filter((ev) => ev.type === "undo").length,
+        shelter_id: chosen.id,
+        shelter_name: chosen.name,
+        shelter_dist_m: Math.round(chosen.dist),
+        screen: `${window.innerWidth}x${window.innerHeight}`,
+        user_agent: navigator.userAgent
+      };
+      const geojson = {
+        type: "FeatureCollection",
+        features: [
+          { type: "Feature", properties: summary, geometry: { type: "LineString", coordinates: trajectory.map((p) => [p.lng, p.lat]) } },
+          ...steps.map((p) => ({ type: "Feature", properties: p, geometry: { type: "Point", coordinates: [p.lng, p.lat] } }))
+        ]
+      };
+
+      showDialog("データを準備しています…", []);
+      const image = await drawTrajectory(session.map_type, trajectory);
+      result = {
+        summary, steps, events: eventRows,
+        csv: toCsv(STEP_COLS, steps),
+        events_csv: toCsv(EVENT_COLS, eventRows),
+        geojson: JSON.stringify(geojson),
+        image_png_base64: image
+      };
+      send();
+    });
+
+    // 軌跡の画像（背景地図つき）を作る
+    async function drawTrajectory(mapType, path) {
+      try {
+        const Z = 17;
+        const project = (lat, lng) => L.CRS.EPSG3857.latLngToPoint(L.latLng(lat, lng), Z);
+        const pts = path.map((p) => project(p.lat, p.lng));
+        const all = pts.concat(AREA.map(([la, ln]) => project(la, ln)));
+        const min = { x: Math.min(...all.map((p) => p.x)) - 60, y: Math.min(...all.map((p) => p.y)) - 60 };
+        const max = { x: Math.max(...all.map((p) => p.x)) + 60, y: Math.max(...all.map((p) => p.y)) + 60 };
+        const scale = Math.min(1, 1600 / Math.max(max.x - min.x, max.y - min.y));
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.round((max.x - min.x) * scale);
+        canvas.height = Math.round((max.y - min.y) * scale);
+        const g = canvas.getContext("2d");
+        g.fillStyle = "#fff";
+        g.fillRect(0, 0, canvas.width, canvas.height);
+        g.scale(scale, scale);
+        g.translate(-min.x, -min.y);
+
+        const jobs = [];
+        for (let x = Math.floor(min.x / 256); x <= Math.floor(max.x / 256); x++) {
+          for (let y = Math.floor(min.y / 256); y <= Math.floor(max.y / 256); y++) {
+            jobs.push(new Promise((done) => {
+              const img = new Image();
+              const timer = setTimeout(done, 6000);
+              img.crossOrigin = "anonymous";
+              img.onload = () => { clearTimeout(timer); g.drawImage(img, x * 256, y * 256); done(); };
+              img.onerror = () => { clearTimeout(timer); done(); };
+              img.src = TILES[mapType].url.replace("{s}", "a").replace("{r}", "").replace("{z}", Z).replace("{x}", x).replace("{y}", y);
+            }));
+          }
+        }
+        await Promise.all(jobs);
+
+        const dot = (p, r, color) => { g.beginPath(); g.arc(p.x, p.y, r, 0, 7); g.fillStyle = color; g.fill(); };
+        g.strokeStyle = "#111827";
+        g.lineWidth = 3;
+        g.beginPath();
+        AREA.forEach(([la, ln], i) => { const q = project(la, ln); i ? g.lineTo(q.x, q.y) : g.moveTo(q.x, q.y); });
+        g.closePath();
+        g.stroke();
+        ACTIVE.forEach((s) => dot(project(s.lat, s.lng), 9, "#2563eb"));
+        g.strokeStyle = "#ef4444";
+        g.lineWidth = 5;
+        g.beginPath();
+        pts.forEach((p, i) => (i ? g.lineTo(p.x, p.y) : g.moveTo(p.x, p.y)));
+        g.stroke();
+        g.font = "bold 14px sans-serif";
+        pts.forEach((p, i) => {
+          dot(p, 6, i === 0 ? "#16a34a" : "#dc2626");
+          g.fillStyle = "#000";
+          g.fillText(i === 0 ? "S" : String(i), p.x + 7, p.y - 6);
+        });
+        g.setTransform(1, 0, 0, 1, 0, 0);
+        g.fillStyle = "#000";
+        g.fillText("© " + TILES[mapType].credit, 8, canvas.height - 8);
+        return canvas.toDataURL("image/png").split(",")[1];
+      } catch (err) {
+        console.warn("画像を作成できませんでした", err);
+        return "";
+      }
+    }
+
+    // ==========================================
+    // 5. 送信
+    // ==========================================
+    let unsent = false;
+
+    function showDialog(message, buttons) {
+      $("overlay").hidden = false;
+      $("dialog-message").textContent = message;
+      ["btn-retry", "btn-save", "btn-close"].forEach((id) => { $(id).hidden = !buttons.includes(id); });
+    }
+
+    async function send() {
+      unsent = true;
+      if (!SUBMIT_URL) {
+        showDialog("送信先が未設定です。データをこの端末に保存してください。", ["btn-save"]);
+        return;
+      }
+      showDialog("データを送信しています。画面を閉じないでください…", []);
+      const abort = new AbortController();
+      const timer = setTimeout(() => abort.abort(), 60000);
+      try {
+        const res = await fetch(SUBMIT_URL, {
+          method: "POST",
+          headers: { "Content-Type": "text/plain;charset=utf-8" },
+          body: JSON.stringify(result),
+          signal: abort.signal
+        });
+        const text = await res.text();
+        let reply;
+        try { reply = JSON.parse(text); } catch (_) { throw new Error("HTTP " + res.status + "（JSONではない応答：公開設定を確認）"); }
+        if (!reply.ok) throw new Error("スクリプトのエラー: " + reply.error);
+        unsent = false;
+        showDialog("送信が完了しました。ご協力ありがとうございました。", ["btn-close"]);
+      } catch (err) {
+        console.warn(err);
+        showDialog("送信に失敗しました。通信を確認して再送してください。失敗が続く場合は、データを保存して実験担当者に渡してください。\n（詳細: " + (err && err.name === "AbortError" ? "タイムアウト" : String(err && err.message || err)) + "）", ["btn-retry", "btn-save"]);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    function download(name, blob) {
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = name;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+
+    $("btn-retry").addEventListener("click", send);
+    $("btn-save").addEventListener("click", () => {
+      const s = result.summary;
+      const name = `${s.participant_id}_${s.map_type}_${s.session_id}`;
+      // 全データを1ファイルに保存（﻿ はExcelの文字化け防止）
+      download(`trajectory_${name}.csv`, new Blob(["﻿" + result.csv], { type: "text/csv" }));
+      download(`alldata_${name}.json`, new Blob([JSON.stringify(result)], { type: "application/json" }));
+      unsent = false;
+      $("btn-close").hidden = false;
+    });
+    $("btn-close").addEventListener("click", () => {
+      $("overlay").hidden = true;
+      $("btn-start").disabled = false;
+      $("participant-id").value = "";
+    });
+    window.addEventListener("beforeunload", (e) => {
+      if (isRunning || unsent) { e.preventDefault(); e.returnValue = ""; }
+    });
+  </script>
+</body>
+</html>
